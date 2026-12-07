@@ -1,0 +1,16 @@
+# ROM / 補丁輸出 —— 唔入 git（玩家自己準備原版 ROM）
+*.sfc
+*.smc
+*.fig
+*.smd
+*.bin
+*.srm
+*.sav
+
+# 本地工具輸出
+out_*.sfc
+__pycache__/
+*.pyc
+
+.DS_Store
+Thumbs.db
