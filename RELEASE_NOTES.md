@@ -1,6 +1,6 @@
-## 魔人転生 (Majin Tensei) — 中文漢化 v4.2
+## 魔神轉生 (Majin Tensei) — 中文漢化 v4.2
 
-Super Famicom《魔人転生》（Japan Rev 2）**繁體中文 / 简体中文** 漢化 IPS 補丁。
+Super Famicom《魔神轉生》（Japan Rev 2）**繁體中文 / 简体中文** 漢化 IPS 補丁。
 
 ### 必須嘅原版 ROM
 
@@ -46,4 +46,4 @@ Windows 用 Floating IPS / Lunar IPS 拖放就得；網頁版可以用 Rom Patch
 ### 版權
 
 補丁內嘅翻譯文字同中文字型由 **Ashley Yan** 創作，以 CC BY-NC-SA 4.0 授權。
-遊戲本體《魔人転生》版權屬原版權方，本 release **不包含**原版 ROM。
+遊戲本體《魔神轉生》版權屬原版權方，本 release **不包含**原版 ROM。

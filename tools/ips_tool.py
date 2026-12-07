@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""IPS patch applier for 《魔人転生》 (Majin Tensei) Chinese patches.
+"""IPS patch applier for 《魔神轉生》 (Majin Tensei) Chinese patches.
 
 Record layout (standard IPS):
     3 bytes offset (24-bit big-endian, ABSOLUTE address in the target ROM)

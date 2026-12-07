@@ -1,6 +1,6 @@
-# 《魔人転生》(Majin Tensei) — 中文漢化 IPS 補丁
+# 《魔神轉生》(Majin Tensei) — 中文漢化 IPS 補丁
 
-**Majin Tensei / 魔人転生**（Japan Rev 2，Super Famicom）中文漢化 IPS 補丁。
+**Majin Tensei / 魔神轉生**（Japan Rev 2，Super Famicom）中文漢化 IPS 補丁。
 
 本 repo 提供 **繁體中文** 與 **简体中文** 兩套漢化 IPS 補丁。
 
@@ -31,7 +31,7 @@
 
 | | |
 |---|---|
-| 遊戲 | 魔人転生（Majin Tensei, Japan Rev 2） |
+| 遊戲 | 魔神轉生（Majin Tensei, Japan Rev 2） |
 | 大小 | 1,572,864 bytes（1.50 MB / 12 Mbit，LoROM） |
 | CRC32 | `5415b5e9` |
 | MD5 | `fdc72b52865167ccabea1e5e23aa2c6d` |
@@ -92,4 +92,4 @@ python3 tools/ips_tool.py verify Majin_Tensei_TW.sfc
 ## 5. 版權
 
 補丁內的翻譯文字同中文字型由 **Ashley Yan** 創作，以 **CC BY-NC-SA 4.0** 授權。
-遊戲本體《魔人転生》版權屬原版權方，本 repo **不包含**原版 ROM。
+遊戲本體《魔神轉生》版權屬原版權方，本 repo **不包含**原版 ROM。
