@@ -21,39 +21,56 @@ Usage:
     python3 ips_tool.py apply  <base.sfc> <patch.ips> <out.sfc>
     python3 ips_tool.py info   <patch.ips>
     python3 ips_tool.py verify <rom.sfc>
-    python3 ips_tool.py run    [manifest.json] [--yes] [--output-all]
+    python3 ips_tool.py run    <input-file> [manifest.json] [--yes] [--output-all]
+    python3 ips_tool.py run    <manifest.json> [--yes] [--output-all]
+    python3 ips_tool.py run    --search [<input-file>] [--yes] [--output-all]
 
-Manifest-driven batch run (see tools/ips_manifest.json for a working example):
+Manifest layout (see tools/ips_manifest.json for a working example):
 
     {
       "defaults": { ...entry fields applied to every entry... },
       "entries": [
         {
           "name":         "mesen-headerless",   // label shown in output (optional)
-          "source":       "base rom path",      // absolute, or relative to the manifest file
+          "priority":     40,                   // optional; order among matches (higher first), falls back to the manifest's priority
+          "source":       "base rom path",      // build mode: the ROM this entry patches; may be omitted when only run from an input file
           "ips":          "patch path",
           "output":       "result.sfc",         // optional; omitted => auto-named (see suffix)
           "suffix":       "_Mesen",             // optional; omitted => "_" + ips file stem
-          "header_bytes": 512,                  // optional; prepended to source before patching
+          "header_bytes": 512,                  // escape hatch: prepend unless the data already carries that header
           "pad_to":       4194304,              // optional; grow result to at least this size
-          "verify":       {"size": 4194304, "crc32": "5D8CB7AC", "sha1": "..."},  // checked on source BEFORE patching
+          "verify":       {"size": 4194304, "crc32": "5D8CB7AC", "sha1": "..."},  // the input facts this entry matches; also pre-checked before build-mode patching
           "expect":       {"size": 4194304, "crc32": "8CB75DC8", "sha1": "..."}   // checked on result AFTER patching
         }
       ]
     }
     (The // comments above are documentation only -- a real manifest is plain JSON.)
 
-    Auto output name = <source dir>/<source stem><suffix><source ext>.
-    Every verify/expect field is optional: "size" is decimal, "crc32"/"sha1" are hex.
-    A source mismatch asks before patching and defaults to No; --yes answers yes to
-    all prompts. Exit status is 0 only when every entry passes its checks.
+    Default job of a manifest: given an INPUT file, find the entry(ies) whose
+    "verify" matches that file's size/crc32/sha1 -- the same facts a README
+    lists to recognise a source dump -- and apply that entry's ips to the input.
+    Several matches => a selection prompt ordered by priority (entry "priority",
+    falling back to the manifest's; highest first; Enter and --yes take the top
+    match, --output-all takes every match in that order). No match => the input's
+    facts and each entry's expectations are printed, exit 1. Without a manifest
+    path the single *.json manifest next to ips_tool.py is used; several of them
+    require an explicit path or --search. Auto output names base themselves on
+    the input file.
 
-    Auto-detection: without a path, run picks up the *.json manifests sitting next
-    to ips_tool.py. Several of them => a selection prompt whose default is the
-    highest top-level "priority" (integer, default 0, higher wins); --yes answers
-    that prompt with the highest priority, and --output-all runs every detected
-    manifest instead of choosing one (--yes also silences the per-entry mismatch
-    prompts). With an explicit path these flags only affect the per-entry prompts.
+    Build mode (a manifest path and no input file): every entry patches its own
+    "source" -- the manifest works as a compile script. Here "verify" is checked
+    before patching; a mismatch asks (defaults to No) and --yes forces it. A
+    forced entry counts as failed: forcing exists only as an escape hatch to
+    apply anyway and boot the game to verify by hand.
+
+    "header_bytes" is the same kind of escape hatch: N zero bytes are prepended
+    so a headerless base can be force-patched with a headered IPS, unless the
+    data already carries that header (size % 0x8000 == N), which keeps a
+    headered input from being double-headed. The intended pairing stays
+    headerless input -> headerless IPS, headered input -> headered IPS.
+
+    Every verify/expect field is optional: "size" is decimal, "crc32"/"sha1"
+    are hex. Exit status is 0 only when every entry passes its checks.
 """
 import hashlib
 import json
@@ -69,7 +86,7 @@ BASE_SIZE = 1572864
 
 # Manifest schema: the accepted entry keys and verification criteria. Anything
 # else is rejected at load time so a typo cannot silently skip a check.
-ENTRY_KEYS = {"name", "source", "ips", "output", "suffix",
+ENTRY_KEYS = {"name", "source", "ips", "output", "suffix", "priority",
               "header_bytes", "pad_to", "verify", "expect"}
 CRITERIA_KEYS = {"size", "crc32", "sha1"}
 
@@ -202,9 +219,10 @@ def validate_manifest(manifest, path):
         if unknown:
             raise ValueError("entries[%d] unknown keys: %s"
                              % (i, ", ".join(sorted(unknown))))
-        for key in ("source", "ips"):
-            if not entry.get(key):
-                raise ValueError("entries[%d] missing '%s'" % (i, key))
+        # source may be omitted: --input supplies the base ROM instead, so it
+        # is only required for runs that patch an entry's own source.
+        if not entry.get("ips"):
+            raise ValueError("entries[%d] missing 'ips'" % i)
         for key in ("verify", "expect"):
             criteria = entry.get(key, {})
             if not isinstance(criteria, dict):
@@ -219,6 +237,9 @@ def validate_manifest(manifest, path):
                                       or not isinstance(value, int) or value < 0):
                 raise ValueError("entries[%d].%s must be a non-negative integer"
                                  % (i, key))
+        if "priority" in entry and (isinstance(entry["priority"], bool)
+                                    or not isinstance(entry["priority"], int)):
+            raise ValueError("entries[%d].priority must be an integer" % i)
         loaded.append(entry)
     return base_dir, loaded, priority
 
@@ -341,8 +362,13 @@ def run_manifest(manifest_path, assume_yes):
     passed = failed = skipped = 0
     for entry in entries:
         label = entry.get("name") or os.path.basename(entry["ips"])
-        source_path = resolve_path(base_dir, entry["source"])
-        ips_path = resolve_path(base_dir, entry["ips"])
+        source_value = entry.get("source")
+        if not source_value:
+            # Without --input nothing supplies the base ROM to patch.
+            print("[FAIL] %s: no source; run it with --input <file>" % label)
+            failed += 1
+            continue
+        source_path = resolve_path(base_dir, source_value)
 
         # The same bytes feed both verification and patching, so the source is
         # read once and checked before anything is written.
@@ -367,61 +393,71 @@ def run_manifest(manifest_path, assume_yes):
                 skipped += 1
                 continue
 
-        try:
-            _, records = parse_ips(ips_path)
-        except (OSError, ValueError) as exc:
-            print("[FAIL] %s: cannot read ips: %s" % (label, exc))
-            failed += 1
-            continue
-
-        header_bytes = entry.get("header_bytes", 0)
-        if header_bytes:
-            # Headered IPS offsets count the copier header, so a headerless
-            # source has to gain one before those offsets line up.
-            source_data = b"\x00" * header_bytes + source_data
-        output_data = apply_ips(source_data, records, entry.get("pad_to"))
-
-        output_path = entry.get("output")
-        if output_path:
-            output_path = resolve_path(base_dir, output_path)
-        else:
-            output_path = auto_output_path(source_path, ips_path, entry.get("suffix"))
-        # Overwriting the source would destroy the only clean copy of the ROM.
-        if (os.path.normcase(os.path.abspath(output_path))
-                == os.path.normcase(os.path.abspath(source_path))):
-            print("[FAIL] %s: output would overwrite the source ROM" % label)
-            failed += 1
-            continue
-
-        try:
-            with open(output_path, "wb") as f:
-                f.write(output_data)
-        except OSError as exc:
-            print("[FAIL] %s: cannot write output: %s" % (label, exc))
-            failed += 1
-            continue
-        print("[OK] %s: wrote %s (%d bytes, crc32=%08X)"
-              % (label, output_path, len(output_data),
-                 zlib.crc32(output_data) & 0xFFFFFFFF))
-
-        problems = check_data(output_data, entry.get("expect") or {})
-        if problems:
-            print("[FAIL] %s: output does not match the manifest:" % label)
-            for problem in problems:
-                print("       - %s" % problem)
-            entry_failed = True
-        if entry_failed:
-            failed += 1
-        else:
+        status = apply_entry(entry, base_dir, source_data, source_path, label)
+        if status == "ok" and not entry_failed:
             passed += 1
+        else:
+            failed += 1
 
     return passed, failed, skipped
 
 
-def cmd_run(manifest_arg, assume_yes, output_all):
+def apply_entry(entry, base_dir, source_data, source_path, label):
+    """Patch source_data with the entry's ips and verify the result.
+
+    Returns "ok" or "failed". source_data is only read, so the caller keeps a
+    usable base for further entries.
+    """
+    ips_path = resolve_path(base_dir, entry["ips"])
+    try:
+        _, records = parse_ips(ips_path)
+    except (OSError, ValueError) as exc:
+        print("[FAIL] %s: cannot read ips: %s" % (label, exc))
+        return "failed"
+
+    header_bytes = entry.get("header_bytes", 0)
+    # Escape hatch: a headerless base gains the copier header the headered IPS
+    # offsets assume, while data that already carries one (size % 0x8000 == N)
+    # passes through so the header is never doubled.
+    if header_bytes and len(source_data) % 0x8000 != header_bytes:
+        source_data = b"\x00" * header_bytes + source_data
+    output_data = apply_ips(source_data, records, entry.get("pad_to"))
+
+    output_path = entry.get("output")
+    if output_path:
+        output_path = resolve_path(base_dir, output_path)
+    else:
+        output_path = auto_output_path(source_path, ips_path, entry.get("suffix"))
+    # Overwriting the source would destroy the only clean copy of the ROM.
+    if (os.path.normcase(os.path.abspath(output_path))
+            == os.path.normcase(os.path.abspath(source_path))):
+        print("[FAIL] %s: output would overwrite the source ROM" % label)
+        return "failed"
+
+    try:
+        with open(output_path, "wb") as f:
+            f.write(output_data)
+    except OSError as exc:
+        print("[FAIL] %s: cannot write output: %s" % (label, exc))
+        return "failed"
+    print("[OK] %s: wrote %s (%d bytes, crc32=%08X)"
+          % (label, output_path, len(output_data),
+             zlib.crc32(output_data) & 0xFFFFFFFF))
+
+    problems = check_data(output_data, entry.get("expect") or {})
+    if problems:
+        print("[FAIL] %s: output does not match the manifest:" % label)
+        for problem in problems:
+            print("       - %s" % problem)
+        return "failed"
+    return "ok"
+
+
+def cmd_run(manifest_arg, search, assume_yes, output_all):
     if manifest_arg:
         targets = [manifest_arg]
     else:
+        # Only reachable with --search; main() rejects the bare form.
         found, problems = detect_manifests()
         for filename, error in problems:
             print("[WARN] %s skipped: %s" % (filename, error))
@@ -446,6 +482,145 @@ def cmd_run(manifest_arg, assume_yes, output_all):
     return 0 if failed == 0 and skipped == 0 else 1
 
 
+def describe_criteria(criteria):
+    """One-line summary of a verify block, for the no-match diagnosis."""
+    if not criteria:
+        return "no verify criteria"
+    parts = []
+    if "size" in criteria:
+        parts.append("size=%s" % criteria["size"])
+    if "crc32" in criteria:
+        parts.append("crc32=%s" % criteria["crc32"])
+    if "sha1" in criteria:
+        parts.append("sha1=%s" % criteria["sha1"])
+    return " ".join(parts)
+
+
+def cmd_input_run(input_path, manifest_arg, search, assume_yes, output_all):
+    """Match an input file against entry verify criteria, then patch the matches."""
+    try:
+        with open(input_path, "rb") as f:
+            input_data = f.read()
+    except OSError as exc:
+        print("cannot read input: %s" % exc)
+        return 1
+
+    if manifest_arg:
+        manifest_paths = [manifest_arg]
+    else:
+        found, problems = detect_manifests()
+        for filename, problem in problems:
+            print("[WARN] %s skipped: %s" % (filename, problem))
+        if search:
+            if not found:
+                print("no manifest detected next to %s"
+                      % os.path.basename(__file__))
+                return 1
+            manifest_paths = [path for path, _ in found]
+        elif len(found) == 1:
+            manifest_paths = [found[0][0]]
+        elif not found:
+            print("no manifest detected next to %s" % os.path.basename(__file__))
+            return 1
+        else:
+            print("several manifests detected; pass a manifest path "
+                  "or use --search")
+            return 1
+
+    loaded = []
+    for manifest_path in manifest_paths:
+        try:
+            base_dir, entries, priority = load_manifest(manifest_path)
+        except (OSError, ValueError) as exc:
+            if search:
+                print("[WARN] %s skipped: %s"
+                      % (os.path.basename(manifest_path), exc))
+                continue
+            print("manifest error: %s: %s" % (manifest_path, exc))
+            return 1
+        loaded.append((manifest_path, base_dir, priority, entries))
+
+    # The input's actual size/crc32/sha1 decide which entries expect exactly
+    # this dump -- the same facts a README lists to identify a source ROM.
+    # Each match carries its effective priority: the entry's own "priority"
+    # when set, otherwise the manifest's, highest first.
+    candidates = []
+    for manifest_order, (manifest_path, base_dir, manifest_priority,
+                         entries) in enumerate(loaded):
+        for entry_index, entry in enumerate(entries):
+            criteria = entry.get("verify") or {}
+            if not criteria or check_data(input_data, criteria):
+                continue
+            priority = entry.get("priority")
+            if priority is None:
+                priority = manifest_priority
+            candidates.append((priority, manifest_order, entry_index,
+                               manifest_path, base_dir, entry))
+    candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
+
+    if not candidates:
+        print("[FAIL] %s matches no entry:" % input_path)
+        print("       input: size=%d crc32=%08X sha1=%s"
+              % (len(input_data), zlib.crc32(input_data) & 0xFFFFFFFF,
+                 hashlib.sha1(input_data).hexdigest()))
+        for manifest_path, base_dir, priority, entries in loaded:
+            for entry in entries:
+                label = entry.get("name") or os.path.basename(entry["ips"])
+                print("       %s expects %s"
+                      % (label, describe_criteria(entry.get("verify") or {})))
+        return 1
+
+    multi_manifest = len({item[3] for item in candidates}) > 1
+    if output_all:
+        chosen = candidates
+    elif assume_yes or len(candidates) == 1:
+        # candidates are sorted highest priority first, so the first is the
+        # pick --yes would make.
+        chosen = [candidates[0]]
+    else:
+        print("Input matches %d entries:" % len(candidates))
+        for index, candidate in enumerate(candidates, 1):
+            priority, manifest_order, entry_index, manifest_path, base_dir, \
+                entry = candidate
+            label = entry.get("name") or os.path.basename(entry["ips"])
+            detail = "%s, priority %d" % (os.path.basename(entry["ips"]),
+                                          priority)
+            if multi_manifest:
+                detail = "%s, %s" % (detail, os.path.basename(manifest_path))
+            print("  [%d] %s (%s)" % (index, label, detail))
+        while True:
+            try:
+                answer = input("Select entry [1-%d] (Enter = 1): "
+                               % len(candidates))
+            except (EOFError, KeyboardInterrupt):
+                print()
+                print("aborted: no selection given; "
+                      "use --yes for the highest priority")
+                return 1
+            answer = answer.strip()
+            if answer == "":
+                chosen = [candidates[0]]
+                break
+            if answer.isdigit() and 1 <= int(answer) <= len(candidates):
+                chosen = [candidates[int(answer) - 1]]
+                break
+            print("enter a number between 1 and %d" % len(candidates))
+
+    passed = failed = 0
+    for priority, manifest_order, entry_index, manifest_path, base_dir, entry \
+            in chosen:
+        label = entry.get("name") or os.path.basename(entry["ips"])
+        if multi_manifest:
+            label = "%s (%s)" % (label, os.path.basename(manifest_path))
+        if apply_entry(entry, base_dir, input_data, input_path, label) == "ok":
+            passed += 1
+        else:
+            failed += 1
+
+    print("summary: %d ok, %d failed, %d skipped" % (passed, failed, 0))
+    return 0 if failed == 0 else 1
+
+
 def main(argv):
     if len(argv) < 2:
         print(__doc__)
@@ -461,18 +636,43 @@ def main(argv):
         cmd_verify(argv[2])
         return 0
     if cmd == "run":
-        flags = [arg for arg in argv[2:] if arg.startswith("--")]
-        paths = [arg for arg in argv[2:] if not arg.startswith("--")]
-        unknown = [flag for flag in flags
-                   if flag not in ("--yes", "--output-all")]
-        if unknown or len(paths) > 1:
-            if unknown:
-                print("unknown option(s): %s" % ", ".join(unknown))
-            if len(paths) > 1:
-                print("run takes at most one manifest path")
+        flags = set()
+        positionals = []
+        error = None
+        for arg in argv[2:]:
+            if arg in ("--yes", "--output-all", "--search"):
+                flags.add(arg)
+            elif arg.startswith("--"):
+                error = "unknown option: %s" % arg
+                break
+            else:
+                positionals.append(arg)
+        # A .json path is a manifest; anything else is the input ROM to match.
+        if error is None and len(positionals) > 2:
+            error = "run takes at most one input file and one manifest path"
+        manifests = [p for p in positionals if p.lower().endswith(".json")]
+        inputs = [p for p in positionals if not p.lower().endswith(".json")]
+        if error is None and (len(manifests) > 1 or len(inputs) > 1):
+            error = "run takes at most one input file and one manifest path"
+        manifest_arg = None
+        input_path = None
+        if error is None:
+            manifest_arg = manifests[0] if manifests else None
+            input_path = inputs[0] if inputs else None
+            if manifest_arg and "--search" in flags:
+                error = "--search cannot be combined with a manifest path"
+            elif not input_path and not manifest_arg and "--search" not in flags:
+                error = "give an input file, a manifest path, or --search"
+        if error:
+            print(error)
             print(__doc__)
             return 1
-        return cmd_run(paths[0] if paths else None,
+        if input_path:
+            return cmd_input_run(input_path, manifest_arg,
+                                 search="--search" in flags,
+                                 assume_yes="--yes" in flags,
+                                 output_all="--output-all" in flags)
+        return cmd_run(manifest_arg, search="--search" in flags,
                        assume_yes="--yes" in flags,
                        output_all="--output-all" in flags)
     print(__doc__)
