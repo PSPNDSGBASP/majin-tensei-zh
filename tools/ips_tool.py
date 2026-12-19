@@ -40,7 +40,8 @@ Manifest layout (see tools/ips_manifest.json for a working example):
           "header_bytes": 512,                  // escape hatch: prepend unless the data already carries that header
           "pad_to":       4194304,              // optional; grow result to at least this size
           "verify":       {"size": 4194304, "crc32": "5D8CB7AC", "sha1": "..."},  // the input facts this entry matches; also pre-checked before build-mode patching
-          "expect":       {"size": 4194304, "crc32": "8CB75DC8", "sha1": "..."}   // checked on result AFTER patching
+          "expect":       {"size": 4194304, "crc32": "8CB75DC8", "sha1": "..."},  // checked on result AFTER patching
+          "ips_verify":   {"size": 2714117, "sha256": "..."}                      // checked on the ips file itself BEFORE applying
         }
       ]
     }
@@ -69,8 +70,10 @@ Manifest layout (see tools/ips_manifest.json for a working example):
     headered input from being double-headed. The intended pairing stays
     headerless input -> headerless IPS, headered input -> headered IPS.
 
-    Every verify/expect field is optional: "size" is decimal, "crc32"/"sha1"
-    are hex. Exit status is 0 only when every entry passes its checks.
+    Every verify/expect/ips_verify field is optional: "size" is decimal,
+    "crc32"/"sha1"/"sha256" are hex. An ips_verify mismatch asks before
+    applying (defaults to No); --yes forces it and the entry counts as failed.
+    Exit status is 0 only when every entry passes its checks.
 """
 import hashlib
 import json
@@ -87,12 +90,16 @@ BASE_SIZE = 1572864
 # Manifest schema: the accepted entry keys and verification criteria. Anything
 # else is rejected at load time so a typo cannot silently skip a check.
 ENTRY_KEYS = {"name", "source", "ips", "output", "suffix", "priority",
-              "header_bytes", "pad_to", "verify", "expect"}
-CRITERIA_KEYS = {"size", "crc32", "sha1"}
+              "header_bytes", "pad_to", "verify", "expect", "ips_verify"}
+CRITERIA_KEYS = {"size", "crc32", "sha1", "sha256"}
 
 
 def parse_ips(path):
-    d = open(path, "rb").read()
+    with open(path, "rb") as f:
+        return parse_ips_data(f.read())
+
+
+def parse_ips_data(d):
     if d[:5] != b"PATCH":
         raise ValueError("not an IPS file: missing PATCH magic")
     recs = []
@@ -168,6 +175,12 @@ def check_data(data, criteria):
         actual = hashlib.sha1(data).hexdigest().upper()
         if int(actual, 16) != expected:
             problems.append("sha1: expected %040X, got %s" % (expected, actual))
+    if "sha256" in criteria:
+        expected = _parse_criterion(criteria["sha256"], hex_mode=True)
+        actual = hashlib.sha256(data).hexdigest().upper()
+        if int(actual, 16) != expected:
+            problems.append("sha256: expected %064X, got %s"
+                            % (expected, actual))
     return problems
 
 
@@ -223,7 +236,7 @@ def validate_manifest(manifest, path):
         # is only required for runs that patch an entry's own source.
         if not entry.get("ips"):
             raise ValueError("entries[%d] missing 'ips'" % i)
-        for key in ("verify", "expect"):
+        for key in ("verify", "expect", "ips_verify"):
             criteria = entry.get(key, {})
             if not isinstance(criteria, dict):
                 raise ValueError("entries[%d].%s must be an object" % (i, key))
@@ -393,7 +406,8 @@ def run_manifest(manifest_path, assume_yes):
                 skipped += 1
                 continue
 
-        status = apply_entry(entry, base_dir, source_data, source_path, label)
+        status = apply_entry(entry, base_dir, source_data, source_path, label,
+                             assume_yes)
         if status == "ok" and not entry_failed:
             passed += 1
         else:
@@ -402,17 +416,36 @@ def run_manifest(manifest_path, assume_yes):
     return passed, failed, skipped
 
 
-def apply_entry(entry, base_dir, source_data, source_path, label):
+def apply_entry(entry, base_dir, source_data, source_path, label, assume_yes):
     """Patch source_data with the entry's ips and verify the result.
 
-    Returns "ok" or "failed". source_data is only read, so the caller keeps a
-    usable base for further entries.
+    Returns "ok", "failed" or "forced" (an ips mismatch was overridden, which
+    still counts as a failed verification). source_data is only read, so the
+    caller keeps a usable base for further entries.
     """
     ips_path = resolve_path(base_dir, entry["ips"])
     try:
-        _, records = parse_ips(ips_path)
-    except (OSError, ValueError) as exc:
+        with open(ips_path, "rb") as f:
+            ips_data = f.read()
+    except OSError as exc:
         print("[FAIL] %s: cannot read ips: %s" % (label, exc))
+        return "failed"
+
+    # The patch file is part of the contract: a stale or corrupted IPS would
+    # silently produce a wrong ROM, so it is checked before anything is written.
+    problems = check_data(ips_data, entry.get("ips_verify") or {})
+    ips_forced = bool(problems)
+    if problems:
+        print("[FAIL] %s: ips does not match the manifest:" % label)
+        for problem in problems:
+            print("       - %s" % problem)
+        if not assume_yes and not confirm("apply '%s' anyway?" % label):
+            return "failed"
+
+    try:
+        _, records = parse_ips_data(ips_data)
+    except ValueError as exc:
+        print("[FAIL] %s: bad ips: %s" % (label, exc))
         return "failed"
 
     header_bytes = entry.get("header_bytes", 0)
@@ -450,7 +483,7 @@ def apply_entry(entry, base_dir, source_data, source_path, label):
         for problem in problems:
             print("       - %s" % problem)
         return "failed"
-    return "ok"
+    return "forced" if ips_forced else "ok"
 
 
 def cmd_run(manifest_arg, search, assume_yes, output_all):
@@ -493,6 +526,8 @@ def describe_criteria(criteria):
         parts.append("crc32=%s" % criteria["crc32"])
     if "sha1" in criteria:
         parts.append("sha1=%s" % criteria["sha1"])
+    if "sha256" in criteria:
+        parts.append("sha256=%s" % criteria["sha256"])
     return " ".join(parts)
 
 
@@ -612,7 +647,8 @@ def cmd_input_run(input_path, manifest_arg, search, assume_yes, output_all):
         label = entry.get("name") or os.path.basename(entry["ips"])
         if multi_manifest:
             label = "%s (%s)" % (label, os.path.basename(manifest_path))
-        if apply_entry(entry, base_dir, input_data, input_path, label) == "ok":
+        if apply_entry(entry, base_dir, input_data, input_path, label,
+                       assume_yes) == "ok":
             passed += 1
         else:
             failed += 1
