@@ -1,0 +1,43 @@
+{
+  "priority": 10,
+  "defaults": {
+    "source": "SF0745 Majin Tensei (Japan) (Rev 2).sfc",
+    "pad_to": 4194304,
+    "verify": {
+      "size": 1572864,
+      "crc32": "5415B5E9",
+      "sha1": "26f5c4afdbe5f4130b10b8aedf393596fba216cb",
+      "sha256": "f49490abbe896d16a71e737994635f53fd5062efb83834c754f8d3597ae00283"
+    }
+  },
+  "entries": [
+    {
+      "name": "zh-tw",
+      "priority": 20,
+      "ips": "patches/Majin_Tensei_ZH-TW_v4.2.ips",
+      "suffix": "_ZH-TW",
+      "ips_verify": {
+        "size": 2714117,
+        "sha256": "1e9e433792cd7b4ccc63b7bd832f3d0049fef619b02908e315ce5d6969a22779"
+      },
+      "expect": {
+        "size": 4194304,
+        "crc32": "06F887D0"
+      }
+    },
+    {
+      "name": "zh-cn",
+      "priority": 10,
+      "ips": "patches/Majin_Tensei_ZH-CN_v4.2.ips",
+      "suffix": "_ZH-CN",
+      "ips_verify": {
+        "size": 2714116,
+        "sha256": "2d7b043ba5db6b5cfecfa92ebf5ef8942f55e1cfe9f04432506876a5d1730c74"
+      },
+      "expect": {
+        "size": 4194304,
+        "crc32": "DCB975F2"
+      }
+    }
+  ]
+}
